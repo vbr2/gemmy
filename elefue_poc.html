@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elefue BLE-MIDI PoC</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background:#101826; color:#eef3fa; }
+  h1 { font-size: 20px; }
+  button { font-size: 18px; padding: 12px 20px; margin: 4px; border-radius: 10px; border: 1px solid #7aa7d9; background:#1e3a5f; color:#fff; }
+  button:disabled { opacity: .45; }
+  #status { margin: 10px 0; font-size: 16px; }
+  #note { font-size: 64px; font-weight: bold; text-align: center; margin: 18px 0 4px; min-height: 80px; }
+  #vel { text-align: center; font-size: 18px; color:#bcd2ee; min-height: 24px; }
+  #log { background:#0a101c; border:1px solid #33506e; border-radius:8px; padding:10px; height: 240px; overflow-y:auto; font-family: monospace; font-size: 13px; white-space: pre-wrap; word-break: break-all; }
+  .row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  select { font-size:16px; padding:8px; }
+</style>
+</head>
+<body>
+<h1>Elefue BLE-MIDI PoC</h1>
+<div id="api"></div>
+<div class="row">
+  <button id="connect">Elefueに接続</button>
+  <button id="disconnect" disabled>切断</button>
+  <label>音色
+    <select id="wave">
+      <option value="sine">サイン（笛風）</option>
+      <option value="triangle">三角波</option>
+      <option value="sawtooth">のこぎり波</option>
+      <option value="square">矩形波</option>
+    </select>
+  </label>
+</div>
+<div id="status">未接続</div>
+<div id="note">--</div>
+<div id="vel"></div>
+<h2 style="font-size:16px">受信ログ（生バイト列）</h2>
+<div id="log"></div>
+
+<script>
+'use strict';
+var MIDI_SERVICE = '03b80e5a-ede8-4b33-a751-6ce34ec4c700';
+var MIDI_CHAR    = '7772e5db-3868-4112-a1a9-f2669d106bf3';
+var NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+var device = null, characteristic = null;
+var audioCtx = null, masterGain = null;
+var voices = {};   // note -> {osc, gain}
+var runningStatus = 0;
+
+function log(msg) {
+  var el = document.getElementById('log');
+  var t = new Date().toLocaleTimeString('ja-JP');
+  el.textContent += '[' + t + '] ' + msg + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+function setStatus(s) { document.getElementById('status').textContent = s; }
+function noteName(n) { return NAMES[n % 12] + (Math.floor(n / 12) - 1); }
+function hex(bytes) {
+  return Array.prototype.map.call(bytes, function (b) {
+    return ('0' + b.toString(16)).slice(-2).toUpperCase();
+  }).join(' ');
+}
+
+// ---- API対応チェック ----
+(function () {
+  var hasBt = !!navigator.bluetooth;
+  var hasMidi = !!navigator.requestMIDIAccess;
+  document.getElementById('api').textContent =
+    'Web Bluetooth: ' + (hasBt ? 'あり' : 'なし') +
+    ' ／ Web MIDI: ' + (hasMidi ? 'あり' : 'なし') +
+    ' ／ UA: ' + navigator.userAgent;
+  log('Web Bluetooth=' + hasBt + ' Web MIDI=' + hasMidi);
+  if (!hasBt) {
+    document.getElementById('connect').disabled = true;
+    setStatus('このブラウザはWeb Bluetoothに未対応です（代替経路の検討が必要）');
+  }
+})();
+
+// ---- 音源（Web Audio） ----
+function ensureAudio() {
+  if (audioCtx) { if (audioCtx.state === 'suspended') audioCtx.resume(); return; }
+  var AC = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AC();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.5;
+  masterGain.connect(audioCtx.destination);
+}
+function noteOn(note, vel) {
+  ensureAudio();
+  noteOff(note, true);
+  var osc = audioCtx.createOscillator();
+  osc.type = document.getElementById('wave').value;
+  osc.frequency.value = 440 * Math.pow(2, (note - 69) / 12);
+  var g = audioCtx.createGain();
+  var peak = Math.max(0.02, vel / 127) * 0.6;
+  var now = audioCtx.currentTime;
+  g.gain.setValueAtTime(0, now);
+  g.gain.linearRampToValueAtTime(peak, now + 0.03);
+  osc.connect(g); g.connect(masterGain);
+  osc.start();
+  voices[note] = { osc: osc, gain: g };
+  document.getElementById('note').textContent = noteName(note);
+  document.getElementById('vel').textContent = 'MIDI ' + note + ' / velocity ' + vel;
+}
+function noteOff(note, immediate) {
+  var v = voices[note];
+  if (!v) return;
+  delete voices[note];
+  var now = audioCtx.currentTime;
+  v.gain.gain.cancelScheduledValues(now);
+  v.gain.gain.setValueAtTime(v.gain.gain.value, now);
+  v.gain.gain.linearRampToValueAtTime(0, now + (immediate ? 0.02 : 0.12));
+  v.osc.stop(now + 0.2);
+  if (Object.keys(voices).length === 0) {
+    document.getElementById('note').textContent = '--';
+    document.getElementById('vel').textContent = '';
+  }
+}
+function allNotesOff() { Object.keys(voices).forEach(function (n) { noteOff(+n); }); }
+
+// ---- BLE-MIDIパケット解析 ----
+// 形式: [header(1B)] ([timestamp(1B)] MIDIメッセージ)*
+// header/timestamp は bit7=1。MIDIメッセージはランニングステータス可。
+function handlePacket(data) {
+  var bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  log('受信 ' + bytes.length + 'B: ' + hex(bytes));
+  var i = 1; // headerを飛ばす
+  while (i < bytes.length) {
+    var b = bytes[i];
+    if (b & 0x80) {
+      // timestampバイトかstatusバイトか: 次がデータバイトで、かつ
+      // statusとして解釈できない場合はtimestampとして飛ばす
+      var hi = b & 0xF0;
+      if (hi >= 0x80 && hi <= 0xE0 || b >= 0xF0) {
+        // statusバイトの可能性。ただしBLE-MIDIではtimestampが先に来るため、
+        // 直前がheader/timestamp直後かどうかで判定する簡易方式:
+        // ここでは「次バイトがstatus(>=0x80)ならtimestamp」とみなす
+        if (i + 1 < bytes.length && (bytes[i + 1] & 0x80)) { i++; continue; }
+        runningStatus = b; i++;
+      } else { i++; continue; }
+    }
+    if (!runningStatus) { i++; continue; }
+    var status = runningStatus, hi2 = status & 0xF0;
+    var need = (hi2 === 0xC0 || hi2 === 0xD0) ? 1 : 2;
+    if (i + need > bytes.length) break;
+    var d1 = bytes[i], d2 = need === 2 ? bytes[i + 1] : 0;
+    i += need;
+    dispatch(status, d1, d2);
+  }
+}
+function dispatch(status, d1, d2) {
+  var hi = status & 0xF0, ch = (status & 0x0F) + 1;
+  if (hi === 0x90 && d2 > 0) { log('Note On  ch' + ch + ' ' + noteName(d1) + ' (' + d1 + ') vel=' + d2); noteOn(d1, d2); }
+  else if (hi === 0x80 || (hi === 0x90 && d2 === 0)) { log('Note Off ch' + ch + ' ' + noteName(d1) + ' (' + d1 + ')'); noteOff(d1); }
+  else if (hi === 0xB0) {
+    log('Control Change ch' + ch + ' CC' + d1 + '=' + d2);
+    if (d1 === 7 && masterGain) masterGain.gain.value = d2 / 127 * 0.8;      // 音量
+    if (d1 === 11) {                                                          // 息の強さ候補
+      document.getElementById('vel').textContent = 'Expression(CC11) ' + d2;
+      if (masterGain) masterGain.gain.value = d2 / 127 * 0.8;
+    }
+    if (d1 === 120 || d1 === 123) allNotesOff();
+  }
+  else if (hi === 0xE0) { log('Pitch Bend ch' + ch + ' ' + ((d2 << 7) | d1)); }
+  else if (hi === 0xC0) { log('Program Change ch' + ch + ' ' + d1); }
+  else { log('その他 status=' + status.toString(16) + ' ' + d1 + ' ' + d2); }
+}
+
+// ---- 接続 ----
+document.getElementById('connect').addEventListener('click', function () {
+  ensureAudio();
+  setStatus('機器を検索中…（一覧からElefueを選んでください）');
+  navigator.bluetooth.requestDevice({
+    filters: [{ services: [MIDI_SERVICE] }],
+    optionalServices: [MIDI_SERVICE]
+  }).then(function (dev) {
+    device = dev;
+    log('選択: ' + (dev.name || '(名前なし)') + ' id=' + dev.id);
+    dev.addEventListener('gattserverdisconnected', function () {
+      setStatus('切断されました'); allNotesOff();
+      document.getElementById('connect').disabled = false;
+      document.getElementById('disconnect').disabled = true;
+      log('gattserverdisconnected');
+    });
+    return dev.gatt.connect();
+  }).then(function (server) {
+    setStatus('GATT接続済み。MIDIサービスを取得中…');
+    return server.getPrimaryService(MIDI_SERVICE);
+  }).then(function (service) {
+    return service.getCharacteristic(MIDI_CHAR);
+  }).then(function (ch) {
+    characteristic = ch;
+    log('Characteristic取得: ' + ch.uuid +
+        ' notify=' + ch.properties.notify + ' write=' + ch.properties.write +
+        ' writeWithoutResponse=' + ch.properties.writeWithoutResponse);
+    ch.addEventListener('characteristicvaluechanged', function (e) {
+      handlePacket(e.target.value);
+    });
+    return ch.startNotifications();
+  }).then(function () {
+    setStatus('接続完了。Elefueを吹いてください');
+    document.getElementById('connect').disabled = true;
+    document.getElementById('disconnect').disabled = false;
+    log('Notify有効化完了');
+  }).catch(function (err) {
+    setStatus('エラー: ' + err.message);
+    log('エラー: ' + err.name + ' ' + err.message);
+  });
+});
+document.getElementById('disconnect').addEventListener('click', function () {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+});
+</script>
+</body>
+</html>
