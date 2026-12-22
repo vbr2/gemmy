@@ -10,7 +10,8 @@
   button { font-size: 16px; padding: 10px 22px; border-radius: 8px; border: 1px solid #1f883d;
            background: #1f883d; color: #fff; cursor: pointer; }
   button:disabled { background: #94d3a2; border-color: #94d3a2; cursor: default; }
-  #resume { background: #0969da; border-color: #0969da; margin-left: 8px; }
+  #next { background: #0969da; border-color: #0969da; margin-left: 8px; font-weight: 700; }
+  #next:disabled { background: #8ec5f5; border-color: #8ec5f5; }
   .note { color: #57606a; font-size: 14px; max-width: 760px; }
   #summary { margin: 16px 0; font-weight: 600; }
   #found { margin: 12px 0; }
@@ -19,33 +20,33 @@
                 padding: 2px 10px; margin: 2px 4px 2px 0; }
   table { border-collapse: collapse; font-family: ui-monospace, monospace; font-size: 15px; }
   td, th { border: 1px solid #d0d7de; padding: 3px 10px; text-align: left; }
-  tr.checking { background: #fff8c5; }
-  tr.missing  { background: #dafbe1; font-weight: 700; }
-  tr.exists   { color: #57606a; }
-  tr.error    { background: #ffebe9; }
+  tr.next-row { background: #fff8c5; }
+  tr.opened { color: #57606a; }
+  tr.missing { background: #dafbe1; font-weight: 700; color: #1f2328; }
+  td button { font-size: 13px; padding: 2px 10px; background: #fff; color: #1f2328;
+              border: 1px solid #d0d7de; }
+  tr.missing td button { background: #1f883d; color: #fff; border-color: #1f883d; }
 </style>
 </head>
 <body>
 <h1>3文字ユーザー名チェック</h1>
 <p class="note">
-  スタートを押すと、数字・アルファベット・ハイフンによる3文字を重複なしで100件作り、
-  リストの上から順に1件ずつ確認して、存在しない（404）ものを探します。
+  スタートを押すと、数字・アルファベット・ハイフンによる3文字を重複なしで100件作ります。
   先頭・末尾がハイフンの形はユーザー名に使えないため除いています。
 </p>
 <p class="note">
-  ブラウザから <code>https://github.com/（3文字）</code> を直接読むとCORSで状態が分からないため、
-  同じ判定になる公式API <code>https://api.github.com/users/（3文字）</code> を使います
-  （存在すれば200、なければ404）。
-  未認証APIは1時間あたり60回までの制限があるため、途中で止まったら表示される時刻以降に
-  「続きから再開」を押してください。
+  「次を開く」を押すたびに、未確認の先頭の <code>https://github.com/（3文字）</code> を
+  新しいタブで開きます。開いた先が404だったら、このページに戻ってその行の
+  「404」ボタンを押して印を付けてください。リストと印はこの端末に保存され、
+  ページを閉じても続きから進められます。
   404でも、予約名や過去に使われた名前などは登録できない場合があります。
 </p>
-<button id="start">スタート</button>
-<button id="resume" hidden>続きから再開</button>
+<button id="start">スタート（新しい100件）</button>
+<button id="next" disabled>次を開く</button>
 <div id="summary"></div>
 <div id="found"></div>
 <table>
-  <thead><tr><th>#</th><th>3文字</th><th>状態</th></tr></thead>
+  <thead><tr><th>#</th><th>3文字</th><th>状態</th><th>印</th></tr></thead>
   <tbody id="list"></tbody>
 </table>
 
@@ -54,109 +55,107 @@
 const ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789";
 const MIDDLE = ALNUM + "-";
 const COUNT = 100;
-const DELAY_MS = 350;
+const STORAGE_KEY = "name-check-v2";
 
 const startBtn = document.getElementById("start");
-const resumeBtn = document.getElementById("resume");
+const nextBtn = document.getElementById("next");
 const summaryEl = document.getElementById("summary");
 const foundEl = document.getElementById("found");
 const listEl = document.getElementById("list");
 
-let names = [];
+// state: { names: [...], opened: number (count opened from top), missing: [names] }
+let state = null;
 let rows = [];
-let nextIndex = 0;
-let running = false;
 
 function randomName() {
   const pick = (s) => s[Math.floor(Math.random() * s.length)];
   return pick(ALNUM) + pick(MIDDLE) + pick(ALNUM);
 }
 
-function makeList() {
-  const set = new Set();
-  while (set.size < COUNT) set.add(randomName());
-  names = [...set];
-  nextIndex = 0;
+function save() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+}
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw);
+    if (!Array.isArray(s.names) || s.names.length !== COUNT) return null;
+    return s;
+  } catch (e) { return null; }
+}
+
+function render() {
   listEl.innerHTML = "";
-  foundEl.innerHTML = "";
-  rows = names.map((name, i) => {
-    const tr = document.createElement("tr");
-    tr.innerHTML = "<td>" + (i + 1) + "</td><td>" + name + "</td><td>未確認</td>";
-    listEl.appendChild(tr);
-    return tr;
-  });
-}
-
-function setRow(i, cls, text) {
-  rows[i].className = cls;
-  rows[i].cells[2].textContent = text;
-}
-
-function updateSummary(extra) {
-  const missing = names.filter((_, i) => rows[i].className === "missing");
-  summaryEl.textContent =
-    "確認済み " + nextIndex + " / " + COUNT + " 件、404は " + missing.length + " 件" +
-    (extra ? "。" + extra : "");
-  foundEl.innerHTML = missing.length
-    ? "404（候補）: " + missing.map((n) => "<span>" + n + "</span>").join("")
-    : "";
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function run() {
-  if (running) return;
-  running = true;
-  startBtn.disabled = true;
-  resumeBtn.hidden = true;
-  while (nextIndex < COUNT) {
-    const i = nextIndex;
-    const name = names[i];
-    setRow(i, "checking", "確認中…");
-    rows[i].scrollIntoView({ block: "nearest" });
-    let res;
-    try {
-      res = await fetch("https://api.github.com/users/" + encodeURIComponent(name), {
-        headers: { "Accept": "application/vnd.github+json" }
-      });
-    } catch (e) {
-      setRow(i, "error", "通信エラー（再開で再試行）");
-      updateSummary("通信エラーのため一時停止しました");
-      break;
-    }
-    if (res.status === 404) {
-      setRow(i, "missing", "404（存在しない）");
-      nextIndex++;
-    } else if (res.status === 200) {
-      setRow(i, "exists", "存在する");
-      nextIndex++;
-    } else if (res.status === 403 || res.status === 429) {
-      setRow(i, "error", "回数制限（未確認）");
-      const reset = Number(res.headers.get("x-ratelimit-reset"));
-      const when = reset
-        ? new Date(reset * 1000).toLocaleTimeString("ja-JP") + " 以降に再開できます"
-        : "しばらく待ってから再開してください";
-      updateSummary("APIの回数制限に達しました。" + when);
-      break;
-    } else {
-      setRow(i, "error", "HTTP " + res.status + "（未確認）");
-      updateSummary("想定外の応答のため一時停止しました");
-      break;
-    }
-    updateSummary(nextIndex >= COUNT ? "完了しました" : "");
-    if (nextIndex < COUNT) await sleep(DELAY_MS);
+  rows = [];
+  if (!state) {
+    summaryEl.textContent = "スタートを押すと100件のリストを作ります。";
+    foundEl.innerHTML = "";
+    nextBtn.disabled = true;
+    return;
   }
-  running = false;
-  startBtn.disabled = false;
-  resumeBtn.hidden = nextIndex >= COUNT;
+  state.names.forEach((name, i) => {
+    const tr = document.createElement("tr");
+    const isMissing = state.missing.includes(name);
+    tr.className = isMissing ? "missing"
+      : i < state.opened ? "opened"
+      : i === state.opened ? "next-row" : "";
+    const status = isMissing ? "404（印あり）"
+      : i < state.opened ? "開いた"
+      : i === state.opened ? "次に開く" : "未確認";
+    tr.innerHTML =
+      "<td>" + (i + 1) + "</td>" +
+      '<td><a href="https://github.com/' + name + '" target="_blank" rel="noopener">' + name + "</a></td>" +
+      "<td>" + status + "</td>";
+    const td = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.textContent = "404";
+    btn.addEventListener("click", () => {
+      const at = state.missing.indexOf(name);
+      if (at >= 0) state.missing.splice(at, 1); else state.missing.push(name);
+      save();
+      render();
+    });
+    td.appendChild(btn);
+    tr.appendChild(td);
+    listEl.appendChild(tr);
+    rows.push(tr);
+  });
+  const done = state.opened >= COUNT;
+  nextBtn.disabled = done;
+  nextBtn.textContent = done ? "全部開きました"
+    : "次を開く（" + (state.opened + 1) + "件目: " + state.names[state.opened] + "）";
+  summaryEl.textContent =
+    "開いた " + state.opened + " / " + COUNT + " 件、404の印は " + state.missing.length + " 件" +
+    (done ? "。完了しました" : "");
+  foundEl.innerHTML = state.missing.length
+    ? "404（候補）: " + state.missing.map((n) => "<span>" + n + "</span>").join("")
+    : "";
+  if (!done && rows[state.opened]) {
+    rows[state.opened].scrollIntoView({ block: "nearest" });
+  }
 }
 
 startBtn.addEventListener("click", () => {
-  makeList();
-  updateSummary("");
-  run();
+  const set = new Set();
+  while (set.size < COUNT) set.add(randomName());
+  state = { names: [...set], opened: 0, missing: [] };
+  save();
+  render();
 });
-resumeBtn.addEventListener("click", run);
+
+nextBtn.addEventListener("click", () => {
+  if (!state || state.opened >= COUNT) return;
+  const name = state.names[state.opened];
+  window.open("https://github.com/" + name, "_blank", "noopener");
+  state.opened++;
+  save();
+  render();
+});
+
+state = load();
+render();
 </script>
 </body>
 </html>
