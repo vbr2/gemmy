@@ -31,8 +31,8 @@
 <body>
 <h1>2文字ユーザー名チェック</h1>
 <p class="note">
-  スタートを押すと、数字・アルファベットによる2文字を重複なしで500件作ります。
-  ハイフンは先頭・末尾に置けないため、2文字では入りません。
+  スタートを押すと、アルファベットだけの2文字を全676通り（26×26）を
+  ランダムな順に並べたリストを作ります。
 </p>
 <p class="note">
   「次を開く」を押すたびに、未確認の先頭の <code>https://github.com/（2文字）</code> を
@@ -41,7 +41,7 @@
   ページを閉じても続きから進められます。
   404でも、予約名や過去に使われた名前などは登録できない場合があります。
 </p>
-<button id="start">スタート（新しい500件）</button>
+<button id="start">スタート（全676件を並べ直す）</button>
 <button id="next" disabled>次を開く</button>
 <div id="summary"></div>
 <div id="found"></div>
@@ -52,9 +52,9 @@
 
 <script>
 "use strict";
-const ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789";
-const COUNT = 500;
-const STORAGE_KEY = "name-check-v3";
+const LETTERS = "abcdefghijklmnopqrstuvwxyz";
+const COUNT = 676;
+const STORAGE_KEY = "name-check-v4";
 
 const startBtn = document.getElementById("start");
 const nextBtn = document.getElementById("next");
@@ -66,9 +66,14 @@ const listEl = document.getElementById("list");
 let state = null;
 let rows = [];
 
-function randomName() {
-  const pick = (s) => s[Math.floor(Math.random() * s.length)];
-  return pick(ALNUM) + pick(ALNUM);
+function allNamesShuffled() {
+  const names = [];
+  for (const a of LETTERS) for (const b of LETTERS) names.push(a + b);
+  for (let i = names.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [names[i], names[j]] = [names[j], names[i]];
+  }
+  return names;
 }
 
 function save() {
@@ -89,7 +94,7 @@ function render() {
   listEl.innerHTML = "";
   rows = [];
   if (!state) {
-    summaryEl.textContent = "スタートを押すと500件のリストを作ります。";
+    summaryEl.textContent = "スタートを押すと全676件のリストを作ります。";
     foundEl.innerHTML = "";
     nextBtn.disabled = true;
     return;
@@ -137,9 +142,7 @@ function render() {
 }
 
 startBtn.addEventListener("click", () => {
-  const set = new Set();
-  while (set.size < COUNT) set.add(randomName());
-  state = { names: [...set], opened: 0, missing: [] };
+  state = { names: allNamesShuffled(), opened: 0, missing: [] };
   save();
   render();
 });
