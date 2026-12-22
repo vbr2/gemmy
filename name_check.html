@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>3文字ユーザー名チェック</title>
+<title>2文字ユーザー名チェック</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 24px; line-height: 1.6; color: #1f2328; }
   h1 { font-size: 22px; }
@@ -29,33 +29,32 @@
 </style>
 </head>
 <body>
-<h1>3文字ユーザー名チェック</h1>
+<h1>2文字ユーザー名チェック</h1>
 <p class="note">
-  スタートを押すと、数字・アルファベット・ハイフンによる3文字を重複なしで100件作ります。
-  先頭・末尾がハイフンの形はユーザー名に使えないため除いています。
+  スタートを押すと、数字・アルファベットによる2文字を重複なしで500件作ります。
+  ハイフンは先頭・末尾に置けないため、2文字では入りません。
 </p>
 <p class="note">
-  「次を開く」を押すたびに、未確認の先頭の <code>https://github.com/（3文字）</code> を
+  「次を開く」を押すたびに、未確認の先頭の <code>https://github.com/（2文字）</code> を
   新しいタブで開きます。開いた先が404だったら、このページに戻ってその行の
   「404」ボタンを押して印を付けてください。リストと印はこの端末に保存され、
   ページを閉じても続きから進められます。
   404でも、予約名や過去に使われた名前などは登録できない場合があります。
 </p>
-<button id="start">スタート（新しい100件）</button>
+<button id="start">スタート（新しい500件）</button>
 <button id="next" disabled>次を開く</button>
 <div id="summary"></div>
 <div id="found"></div>
 <table>
-  <thead><tr><th>#</th><th>3文字</th><th>状態</th><th>印</th></tr></thead>
+  <thead><tr><th>#</th><th>2文字</th><th>状態</th><th>印</th></tr></thead>
   <tbody id="list"></tbody>
 </table>
 
 <script>
 "use strict";
 const ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789";
-const MIDDLE = ALNUM + "-";
-const COUNT = 100;
-const STORAGE_KEY = "name-check-v2";
+const COUNT = 500;
+const STORAGE_KEY = "name-check-v3";
 
 const startBtn = document.getElementById("start");
 const nextBtn = document.getElementById("next");
@@ -69,7 +68,7 @@ let rows = [];
 
 function randomName() {
   const pick = (s) => s[Math.floor(Math.random() * s.length)];
-  return pick(ALNUM) + pick(MIDDLE) + pick(ALNUM);
+  return pick(ALNUM) + pick(ALNUM);
 }
 
 function save() {
@@ -90,7 +89,7 @@ function render() {
   listEl.innerHTML = "";
   rows = [];
   if (!state) {
-    summaryEl.textContent = "スタートを押すと100件のリストを作ります。";
+    summaryEl.textContent = "スタートを押すと500件のリストを作ります。";
     foundEl.innerHTML = "";
     nextBtn.disabled = true;
     return;
